@@ -2,13 +2,19 @@
 from pathlib import Path
 from io import BytesIO
 
+import numpy as np
 import torch
+
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
-from torchvision import transforms
 
 from model import PlantDiseaseCNN
+
+
+# Limit CPU threads to reduce memory usage
+torch.set_num_threads(1)
+torch.set_num_interop_threads(1)
 
 
 # Application
@@ -18,16 +24,17 @@ app = FastAPI(
     version="1.0.0"
 )
 
+
 # Allow requests from the React frontend
 app.add_middleware(
     CORSMiddleware,
-   allow_origins=[
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:5174",
-    "http://127.0.0.1:5174",
-    "https://plant-care-ai-mu.vercel.app",
-],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
+        "https://plant-care-ai-mu.vercel.app",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -47,6 +54,17 @@ checkpoint = torch.load(
 )
 
 class_names = checkpoint["class_names"]
+image_size = checkpoint["image_size"]
+
+normalize_mean = torch.tensor(
+    checkpoint["normalize_mean"],
+    dtype=torch.float32
+).view(3, 1, 1)
+
+normalize_std = torch.tensor(
+    checkpoint["normalize_std"],
+    dtype=torch.float32
+).view(3, 1, 1)
 
 model = PlantDiseaseCNN(
     num_classes=checkpoint["num_classes"]
@@ -56,27 +74,18 @@ model.load_state_dict(checkpoint["model_state_dict"])
 model.to(device)
 model.eval()
 
-
-# Image preprocessing (must match Colab)
-transform = transforms.Compose([
-    transforms.Resize((
-        checkpoint["image_size"],
-        checkpoint["image_size"]
-    )),
-    transforms.ToTensor(),
-    transforms.Normalize(
-        mean=checkpoint["normalize_mean"],
-        std=checkpoint["normalize_std"]
-    )
-])
+# Release checkpoint from memory
+del checkpoint
 
 
+# Helper function
 def readable_name(class_name):
     name = class_name.replace("Tomato___", "")
     name = name.replace("_", " ")
     return name
 
 
+# Routes
 @app.get("/")
 def home():
     return {
@@ -96,7 +105,11 @@ def health():
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
 
-    if file.content_type not in ["image/jpeg", "image/png", "image/webp"]:
+    if file.content_type not in [
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+    ]:
         raise HTTPException(
             status_code=400,
             detail="Please upload a JPG, PNG, or WEBP image."
@@ -112,24 +125,48 @@ async def predict(file: UploadFile = File(...)):
             )
 
         image = Image.open(BytesIO(contents)).convert("RGB")
-        input_tensor = transform(image).unsqueeze(0).to(device)
 
-        with torch.no_grad():
+        image = image.resize(
+            (image_size, image_size),
+            Image.Resampling.BILINEAR
+        )
+
+        image_array = np.asarray(
+            image,
+            dtype=np.float32
+        ) / 255.0
+
+        input_tensor = torch.from_numpy(image_array)
+        input_tensor = input_tensor.permute(2, 0, 1)
+
+        input_tensor = (
+            input_tensor - normalize_mean
+        ) / normalize_std
+
+        input_tensor = input_tensor.unsqueeze(0).to(device)
+
+        with torch.inference_mode():
             outputs = model(input_tensor)
             probabilities = torch.softmax(outputs, dim=1)[0]
 
-        confidence, predicted_index = torch.max(probabilities, dim=0)
+        confidence, predicted_index = torch.max(
+            probabilities,
+            dim=0
+        )
 
         predicted_class = class_names[predicted_index.item()]
 
         top_values, top_indices = torch.topk(
-            probabilities, k=min(3, len(class_names))
+            probabilities,
+            k=min(3, len(class_names))
         )
 
         top_predictions = [
             {
                 "class_name": class_names[index.item()],
-                "disease_name": readable_name(class_names[index.item()]),
+                "disease_name": readable_name(
+                    class_names[index.item()]
+                ),
                 "confidence": round(value.item() * 100, 2)
             }
             for value, index in zip(top_values, top_indices)
